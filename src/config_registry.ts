@@ -33,6 +33,8 @@ export const CONFIG = {
     casino_timeout_ms: {type: "number", default: 5 * 60 * 1000, public: true, min: 0},
     casino_pot: {type: "number", default: 20, public: false, min: 0},
     casino_pot_seed: {type: "number", default: 20, public: false, min: 0},
+    casino_ride_enabled: {type: "boolean", default: true, public: true},
+    casino_ride_max_payout: {type: "number", default: 60, public: false, min: 1},
     chaos_enabled: {type: "boolean", default: false, public: true},
     chaos_interval_ms: {type: "number", default: 3 * 60 * 1000, public: false, min: 10000},
     chaos_vote_ms: {type: "number", default: 15000, public: false, min: 5000},

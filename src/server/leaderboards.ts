@@ -50,7 +50,7 @@ const LEADERBOARDS: LeaderboardDefinition[] = [
         feature: "casino",
         title: "Biggest gambler",
         unit: "spins",
-        query: `SELECT user_id, COUNT(*) AS value FROM casino_log GROUP BY user_id`,
+        query: `SELECT user_id, COUNT(*) AS value FROM casino_log WHERE outcome_id NOT LIKE 'ride\\_%' GROUP BY user_id`,
     },
     {
         key: "luckiest",
@@ -65,6 +65,13 @@ const LEADERBOARDS: LeaderboardDefinition[] = [
         title: "Biggest jackpot",
         unit: "pixels",
         query: `SELECT user_id, MAX(payout) AS value FROM casino_log WHERE outcome_id = 'jackpot' GROUP BY user_id`,
+    },
+    {
+        key: "biggest_bust",
+        feature: "casino",
+        title: "Biggest bust",
+        unit: "pixels lost",
+        query: `SELECT user_id, MAX(-payout) AS value FROM casino_log WHERE outcome_id = 'ride_bust' GROUP BY user_id`,
     },
     {
         key: "most_clowned",
@@ -151,8 +158,9 @@ interface CountRow {
 export const load_counter_stats = async (pool: Pool, set_counter: (key: string, value: number) => void): Promise<void> => {
     const counters: {key: string; query: string}[] = [
         {key: "pixels_gifted", query: `SELECT SUM(amount) AS value FROM gift_log WHERE source = 'gift'`},
-        {key: "casino_spins", query: `SELECT COUNT(*) AS value FROM casino_log`},
-        {key: "casino_pixels_won", query: `SELECT SUM(payout) AS value FROM casino_log`},
+        {key: "casino_spins", query: `SELECT COUNT(*) AS value FROM casino_log WHERE outcome_id NOT LIKE 'ride\\_%'`},
+        {key: "casino_rides", query: `SELECT COUNT(*) AS value FROM casino_log WHERE outcome_id LIKE 'ride\\_%'`},
+        {key: "casino_pixels_won", query: `SELECT SUM(payout) AS value FROM casino_log WHERE payout > 0`},
         {key: "casino_jackpots", query: `SELECT COUNT(*) AS value FROM casino_log WHERE outcome_id = 'jackpot'`},
         {key: "ducks_summoned", query: `SELECT COUNT(*) AS value FROM casino_log WHERE outcome_id = 'duck'`},
         {key: "misplaced_glasses", query: `SELECT COUNT(*) AS value FROM casino_log WHERE outcome_id = 'no_glasses'`}

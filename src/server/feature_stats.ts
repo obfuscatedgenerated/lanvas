@@ -15,6 +15,7 @@ const STAT_FEATURES: Record<string, Feature> = {
     pixels_gifted: "gifting",
 
     casino_spins: "casino",
+    casino_rides: "casino",
     casino_pixels_won: "casino",
     casino_jackpots: "casino",
     ducks_summoned: "casino",

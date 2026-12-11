@@ -1429,6 +1429,20 @@ const AdminPageInteractivity = () => {
                     help="The current pot value. This it automatically filled by expired gifts etc, so only edit manually if you know what you're doing."
                     confirm_note="This will reset the pot to this value, and is not recommended unless you know what you're doing."
                 />
+
+                <ConfigCheckbox
+                    config_key="casino_ride_enabled"
+                    label="Double or nothing enabled"
+                    confirm_name="double or nothing"
+                    help="After a win the spinner gets 15 seconds to stake it on double or nothing (40% to double, up to 3 times). Losses go into the pot."
+                />
+
+                <ConfigNumberInput
+                    config_key="casino_ride_max_payout"
+                    label="Double or nothing max payout"
+                    confirm_name="double or nothing max payout"
+                    help="A ride is only offered while doubling stays at or under this, and never past 8x the original win."
+                />
             </AdminSection>
 
             <AdminSection title="Chaos mod" row>

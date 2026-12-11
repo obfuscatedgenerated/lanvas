@@ -1,13 +1,13 @@
 import type {Server} from "socket.io";
 import type {Pool} from "pg";
 
-import type {Author, GiftLogEntry, WheelSegment} from "@/types";
+import type {Author, GiftLogEntry, HeldGift, RideOfferInfo, WheelSegment} from "@/types";
 import type {ConnectedUserDetails} from "@/server/types";
 
 import {get_config, set_config} from "@/server/config";
 
 import {get_active_users} from "@/server/afk";
-import {emit_gift_info, give_gift, user_room} from "@/server/gifts";
+import {emit_gift_info, give_gift, take_gift, user_room} from "@/server/gifts";
 import {prank_user} from "@/server/pranks";
 import snowflake from "@/snowflake";
 import {increment_virtual_stat} from "@/server/stats";
@@ -30,7 +30,12 @@ export interface CasinoContext {
     spinner: Author;
     connected_users: Set<ConnectedUserDetails>;
     payout: number;
+
+    // the gift the house paid the spinner with, so let it ride can stake exactly that
+    payout_gift: HeldGift | null;
 }
+
+export type BaseCasinoContext = Omit<CasinoContext, "payout" | "payout_gift">;
 
 export type CasinoOutcomeKind = "win" | "weird" | "bust";
 
@@ -142,10 +147,11 @@ const give_pixels = async (context: CasinoContext, from: Author, to: Author, amo
         console.error("Failed to log casino gift:", db_error);
     }
 
-    give_gift(to.user_id, from, amount, gift_snowflake.toString());
+    const gift = give_gift(to.user_id, from, amount, gift_snowflake.toString());
 
     if (from.user_id === HOUSE_AUTHOR.user_id && to.user_id === context.spinner.user_id) {
         context.payout += amount;
+        context.payout_gift = gift;
     }
 
     emit_gift_info(context.io, to.user_id);
@@ -485,9 +491,171 @@ const record_spin = async (context: CasinoContext, outcome: CasinoOutcome): Prom
     }
 };
 
-export const spin = (base_context: Omit<CasinoContext, "payout">): CasinoOutcome => {
+// let it ride: after a win the spinner can stake that payout on double or nothing.
+// odds favour the house and losses feed the pot, so on average it drains pixels rather than minting them
+
+const RIDE_WINDOW_MS = 15 * 1000;
+const RIDE_WIN_CHANCE = 0.4;
+const RIDE_MAX_DOUBLES = 3;
+
+// a ride can never grow past this many times the original win, nor past casino_ride_max_payout
+const RIDE_MAX_MULTIPLIER = 8;
+
+// losses this big get the banner rather than the feed
+const RIDE_BIG_LOSS = 20;
+
+const RIDE_DOUBLE_SEGMENT_ID = "double";
+const RIDE_BUST_SEGMENT_ID = "bust";
+
+const RIDE_SEGMENTS: WheelSegment[] = [
+    {id: RIDE_DOUBLE_SEGMENT_ID, label: "×2", color: "#16a34a", weight: RIDE_WIN_CHANCE},
+    {id: RIDE_BUST_SEGMENT_ID, label: "Bust", color: "#dc2626", weight: 1 - RIDE_WIN_CHANCE},
+];
+
+interface RideOffer {
+    gift_id: string;
+    stake: number;
+    doubles: number;
+    cap: number;
+    expires: number;
+}
+
+// user id to their open double or nothing offer
+const ride_offers = new Map<string, RideOffer>();
+
+const ride_offer_info = (offer: RideOffer): RideOfferInfo => ({
+    stake: offer.stake,
+    doubles: offer.doubles,
+    max_doubles: RIDE_MAX_DOUBLES,
+    win_chance: RIDE_WIN_CHANCE,
+    remaining_ms: Math.max(0, offer.expires - Date.now()),
+    segments: RIDE_SEGMENTS,
+});
+
+// so reopening the popup mid offer still shows it
+export const get_ride_offer = (user_id: string): RideOfferInfo | null => {
+    const offer = ride_offers.get(user_id);
+    if (!offer) {
+        return null;
+    }
+
+    if (offer.expires <= Date.now()) {
+        ride_offers.delete(user_id);
+        return null;
+    }
+
+    return ride_offer_info(offer);
+};
+
+// offers double or nothing when doubling still fits under the cap, otherwise the run just ends
+const offer_ride = (io: Server, user_id: string, gift: HeldGift, stake: number, doubles: number, cap: number): void => {
+    if (!get_config("casino_ride_enabled") || doubles >= RIDE_MAX_DOUBLES || stake * 2 > cap) {
+        ride_offers.delete(user_id);
+        return;
+    }
+
+    const offer: RideOffer = {
+        gift_id: gift.id,
+        stake,
+        doubles,
+        cap,
+        expires: Date.now() + RIDE_WINDOW_MS,
+    };
+
+    ride_offers.set(user_id, offer);
+    io.to(user_room(user_id)).emit("ride_offer", ride_offer_info(offer));
+};
+
+// best effort like record_spin, a win logs the extra pixels gained and a bust logs the stake lost as a negative payout
+const record_ride = async (context: CasinoContext, won: boolean, stake: number): Promise<void> => {
+    increment_virtual_stat("casino_rides", 1, true);
+
+    if (won) {
+        increment_virtual_stat("casino_pixels_won", stake, true);
+    }
+
+    context.io.to("stats").emit("stats", get_visible_stats());
+
+    try {
+        await context.pool.query(
+            "INSERT INTO casino_log (snowflake, user_id, outcome_id, kind, payout) VALUES ($1, $2, $3, $4, $5)",
+            [snowflake.generate(), context.spinner.user_id, won ? "ride_win" : "ride_bust", won ? "win" : "bust", won ? stake : -stake]
+        );
+    } catch (db_error) {
+        console.error("Failed to log casino ride:", db_error);
+    }
+};
+
+export type RideStartResult = "started" | "no_offer" | "spent";
+
+// claims the offer and takes the stake synchronously so a double click can't ride twice, then resolves once the spinner's wheel lands
+export const let_it_ride = (base_context: BaseCasinoContext): RideStartResult => {
+    const spinner = base_context.spinner;
+    const offer = ride_offers.get(spinner.user_id);
+    ride_offers.delete(spinner.user_id);
+
+    if (!offer || offer.expires <= Date.now()) {
+        return "no_offer";
+    }
+
+    // anything already placed from the winnings is off the table, whatever is left gets staked
+    const stake = take_gift(spinner.user_id, offer.gift_id);
+    if (stake === 0) {
+        return "spent";
+    }
+
+    emit_gift_info(base_context.io, spinner.user_id);
+
+    const won = Math.random() < RIDE_WIN_CHANCE;
+    const segment_id = won ? RIDE_DOUBLE_SEGMENT_ID : RIDE_BUST_SEGMENT_ID;
+    const doubles = offer.doubles + 1;
+    const context: CasinoContext = {...base_context, payout: 0, payout_gift: null};
+
+    base_context.io.to(user_room(spinner.user_id)).emit("ride_started", {segment_id});
+
+    setTimeout(async () => {
+        try {
+            let message: string;
+            let announce: CasinoOutcome["announce"];
+
+            if (won) {
+                await give_pixels(context, HOUSE_AUTHOR, spinner, stake * 2);
+                message = `🎲 ${spinner.name} went double or nothing and turned ${stake} into ${stake * 2} pixels!`;
+                announce = doubles >= 2 ? "banner" : "feed";
+            } else {
+                const pot = add_to_pot(context.io, context.pool, stake);
+                message = `🎲 ${spinner.name} went double or nothing on ${stake} pixels and lost the lot (pot: ${pot})`;
+                announce = stake >= RIDE_BIG_LOSS ? "banner" : "feed";
+            }
+
+            await record_ride(context, won, stake);
+
+            context.io.emit("casino_result", {
+                outcome_id: won ? "ride_win" : "ride_bust",
+                kind: won ? "win" : "bust",
+                spinner,
+                message,
+                announce,
+            });
+
+            context.io.to(user_room(spinner.user_id)).emit("ride_result", {won, message});
+
+            if (won && context.payout_gift) {
+                offer_ride(context.io, spinner.user_id, context.payout_gift, stake * 2, doubles, offer.cap);
+            }
+        } catch (ride_error) {
+            console.error("Casino ride failed:", ride_error);
+        }
+    }, wheel_spin_total_ms(segment_id, null));
+
+    return "started";
+};
+
+export const spin = (base_context: BaseCasinoContext): CasinoOutcome => {
     const outcome = roll();
-    const context: CasinoContext = {...base_context, payout: 0};
+    const context: CasinoContext = {...base_context, payout: 0, payout_gift: null};
+
+    ride_offers.delete(context.spinner.user_id);
 
     setTimeout(async () => {
         try {
@@ -504,6 +672,11 @@ export const spin = (base_context: Omit<CasinoContext, "payout">): CasinoOutcome
 
             // the spinner's popup shows its own result without needing to know who it's signed in as
             context.io.to(user_room(context.spinner.user_id)).emit("casino_own_result", {outcome_id: outcome.id, message});
+
+            if (outcome.kind === "win" && context.payout_gift && context.payout > 0) {
+                const cap = Math.min(context.payout * RIDE_MAX_MULTIPLIER, get_config("casino_ride_max_payout"));
+                offer_ride(context.io, context.spinner.user_id, context.payout_gift, context.payout, 0, cap);
+            }
         } catch (apply_error) {
             console.error(`Casino outcome ${outcome.id} failed:`, apply_error);
         }

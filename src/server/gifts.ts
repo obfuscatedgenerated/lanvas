@@ -120,6 +120,23 @@ export const consume_gift = (user_id: string): ConsumeGiftResult => {
     return {status: "consumed", gift};
 }
 
+// pull whatever is left of one specific gift back out of a user's jar, returning how many pixels it still held
+export const take_gift = (user_id: string, gift_id: string): number => {
+    const gifts = prune_gifts(user_id);
+    const gift = gifts.find((held_gift) => held_gift.id === gift_id);
+
+    if (!gift) {
+        return 0;
+    }
+
+    const amount = gift.amount;
+    gift.amount = 0;
+
+    prune_gifts(user_id);
+
+    return amount;
+}
+
 // give back a spent pixel, e.g. if the placement failed to persist
 export const refund_gift = (user_id: string, gift: HeldGift): void => {
     if (gift.expires <= Date.now()) {

@@ -53,6 +53,18 @@ export interface WheelSegment {
     weight?: number; // relative slice size, defaults to 1
 }
 
+// a standing double or nothing offer on the spinner's last win
+export interface RideOfferInfo {
+    stake: number;
+    doubles: number;
+    max_doubles: number;
+    win_chance: number;
+    remaining_ms: number;
+
+    // the two slice double or bust wheel, sized from the real odds
+    segments: WheelSegment[];
+}
+
 export interface LeaderboardEntry {
     name: string;
     avatar_url: string | null;
