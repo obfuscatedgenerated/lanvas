@@ -6,7 +6,8 @@ import {createCanvas} from "@napi-rs/canvas";
 import * as fs from "fs";
 import * as path from "path";
 import {fileURLToPath} from "url";
-import {spawn} from "child_process";
+import {spawn, ChildProcessWithoutNullStreams} from "child_process";
+import {once} from "events";
 
 import ProgressBar from "progress";
 
@@ -21,23 +22,27 @@ if (!fs.existsSync(output_dir)) {
     fs.mkdirSync(output_dir);
 }
 
-const normal_output_dir = path.join(output_dir, "normal");
-const timestamped_output_dir = path.join(output_dir, "timestamped");
+// TODO command line args for output dir, pixel size, fps, etc
 
-if (!fs.existsSync(normal_output_dir)) {
-    fs.mkdirSync(normal_output_dir);
-}
-if (!fs.existsSync(timestamped_output_dir)) {
-    fs.mkdirSync(timestamped_output_dir);
-}
-
-// TODO command line args for output dir, pixel size, seconds per pixel, etc
-
-const PIXEL_SIZE = 10; // use slight oversampling. could also instead use pixelated on parent, but that leads to weird subpixel artifacts
-const SECONDS_PER_PIXEL = 0.01667; // show each new pixel for this many seconds in the video
+const PIXEL_SIZE = 10; // upscale factor for the output video
+const FRAMES_PER_SECOND = 60; // each new pixel gets one frame, so this is pixels shown per second
 const LAST_FRAME_HOLD_TIME = 3; // seconds to hold on the last frame
 
-const PAGE_SIZE = 250; // number of pixels to process in each db query
+const PAGE_SIZE = 5000; // number of pixels to process in each db query
+
+// height (in output px) of the strip at the bottom that the timestamp is drawn over
+const TIMESTAMP_STRIP_HEIGHT = 40;
+
+// vp9 settings: cpu-used 4 + row-mt is many times faster than the default (cpu-used 0) with little visible difference for flat pixel art
+const VP9_ARGS = [
+    "-c:v", "libvpx-vp9",
+    "-pix_fmt", "yuv420p",
+    "-crf", "32",
+    "-b:v", "0",
+    "-deadline", "good",
+    "-cpu-used", "4",
+    "-row-mt", "1",
+];
 
 const client = new Client({
     host: process.env.PGHOST,
@@ -51,14 +56,14 @@ let grid_width: number = CONFIG.grid_width.default;
 let grid_height: number = CONFIG.grid_height.default;
 let last_snowflake = "0";
 
-// TODO jump to newest canvas state based on existing files in output dir to speed up process
-
 const ffmpeg = async (args: string[], print_stdout = false, print_stderr = false) => {
     let stdout_data = "";
     let stderr_data = "";
 
     return new Promise<{stderr: string, stdout: string}>((resolve, reject) => {
         const ffmpeg = spawn("ffmpeg", args);
+
+        ffmpeg.on("error", reject);
 
         ffmpeg.stdout.on("data", (data) => {
             stdout_data += data.toString();
@@ -86,7 +91,61 @@ const ffmpeg = async (args: string[], print_stdout = false, print_stderr = false
     });
 }
 
+// spawns an ffmpeg that reads raw rgba frames from stdin and encodes them to a webm
+const spawn_raw_encoder = (input_width: number, input_height: number, filters: string[], output_path: string) => {
+    const encoder = spawn("ffmpeg", [
+        "-y",
+        "-f", "rawvideo",
+        "-pix_fmt", "rgba",
+        "-s", `${input_width}x${input_height}`,
+        "-r", `${FRAMES_PER_SECOND}`,
+        "-i", "-",
+        "-vf", [...filters, `tpad=stop_mode=clone:stop_duration=${LAST_FRAME_HOLD_TIME}`].join(","),
+        ...VP9_ARGS,
+        output_path,
+    ]);
+
+    let stderr_data = "";
+    encoder.stderr.on("data", (data) => {
+        stderr_data += data.toString();
+    });
+
+    const finished = new Promise<void>((resolve, reject) => {
+        encoder.on("error", reject);
+        encoder.on("close", (code) => {
+            if (code === 0) {
+                resolve();
+            } else {
+                reject(new Error(`ffmpeg exited with code ${code} while writing ${output_path}. Stderr: ${stderr_data}`));
+            }
+        });
+    });
+
+    // surfaced through the finished promise instead
+    encoder.stdin.on("error", () => {});
+
+    return {encoder, finished};
+}
+
+const write_frame = async (encoder: ChildProcessWithoutNullStreams, frame: Buffer) => {
+    if (!encoder.stdin.write(frame)) {
+        await once(encoder.stdin, "drain");
+    }
+}
+
 const main = async () => {
+    // test for ffmpeg with libvpx before doing any work
+    try {
+        const version = await ffmpeg(["-version"]);
+        if (!version.stdout.includes("--enable-libvpx")) {
+            console.error("ffmpeg is not compiled with libvpx support, cannot generate webm videos. Please install a version of ffmpeg with libvpx support.");
+            return;
+        }
+    } catch (_e) {
+        console.error("ffmpeg not found. Please install ffmpeg to enable video generation.");
+        return;
+    }
+
     await client.connect();
 
     // get width and size from config
@@ -104,196 +163,117 @@ const main = async () => {
     console.log(`Grid size is set to ${grid_width}x${grid_height}. If grid size has changed over time, images may be truncated or have blank space.`);
     // TODO: log changes to grid size over time to reconstruct accurately?
 
-    // create empty canvases
-    const normal_canvas = createCanvas(grid_width * PIXEL_SIZE, grid_height * PIXEL_SIZE);
-    const timestamped_canvas = createCanvas(grid_width * PIXEL_SIZE, grid_height * PIXEL_SIZE);
+    const output_width = grid_width * PIXEL_SIZE;
+    const output_height = grid_height * PIXEL_SIZE;
 
-    const normal_ctx = normal_canvas.getContext("2d");
+    // normal video is rendered at 1px per grid pixel and upscaled by ffmpeg, so frames are tiny
+    const native_canvas = createCanvas(grid_width, grid_height);
+    const native_ctx = native_canvas.getContext("2d");
+
+    // timestamped video needs full resolution for legible text
+    const timestamped_canvas = createCanvas(output_width, output_height);
     const timestamped_ctx = timestamped_canvas.getContext("2d");
 
-    if (!normal_ctx) {
+    if (!native_ctx || !timestamped_ctx) {
         throw new Error("Failed to get canvas context");
     }
 
-    if (!timestamped_ctx) {
-        throw new Error("Failed to get canvas context");
-    }
-
-    // ensure image smoothing is disabled for pixelated look
-    normal_ctx.imageSmoothingEnabled = false;
+    native_ctx.imageSmoothingEnabled = false;
     timestamped_ctx.imageSmoothingEnabled = false;
 
-    // fill normal canvas with white
-    normal_ctx.fillStyle = "#FFFFFF";
-    normal_ctx.fillRect(0, 0, normal_canvas.width, normal_canvas.height);
+    native_ctx.fillStyle = "#FFFFFF";
+    native_ctx.fillRect(0, 0, grid_width, grid_height);
+    timestamped_ctx.fillStyle = "#FFFFFF";
+    timestamped_ctx.fillRect(0, 0, output_width, output_height);
 
-    // create ffmpeg format concat lists
-    const normal_list_path = path.join(output_dir, "normal_list.txt");
-    const timestamped_list_path = path.join(output_dir, "timestamped_list.txt");
+    // the region under the timestamp that gets restored from the native canvas each frame
+    const strip_rows = Math.min(grid_height, Math.ceil(TIMESTAMP_STRIP_HEIGHT / PIXEL_SIZE));
+    const strip_native_y = grid_height - strip_rows;
 
-    // remove existing files
-    if (fs.existsSync(normal_list_path)) {
-        fs.unlinkSync(normal_list_path);
-    }
-    if (fs.existsSync(timestamped_list_path)) {
-        fs.unlinkSync(timestamped_list_path);
-    }
+    const normal_video_path = path.join(output_dir, "timelapse_normal.webm");
+    const timestamped_video_path = path.join(output_dir, "timelapse_timestamped.webm");
 
-    const normal_list_file = fs.createWriteStream(normal_list_path);
-    const timestamped_list_file = fs.createWriteStream(timestamped_list_path);
+    const normal_output = spawn_raw_encoder(grid_width, grid_height, [`scale=${output_width}:${output_height}:flags=neighbor`], normal_video_path);
+    const timestamped_output = spawn_raw_encoder(output_width, output_height, [], timestamped_video_path);
 
     // count total pixels for progress logging
     const count_res = await client.query("SELECT COUNT(*) FROM pixels");
     const total_pixels = parseInt(count_res.rows[0].count, 10);
 
-    const progress_bar = new ProgressBar("Generating timelapse images [:bar] :current/:total (:percent) :etas", {
+    const progress_bar = new ProgressBar("Rendering timelapse [:bar] :current/:total (:percent) :etas", {
         total: total_pixels,
         width: 40,
     });
 
-    let page_idx = 0;
-    let page_rows: {x: number, y: number, color: string, snowflake: string}[] = [];
     let processed_rows = 0;
+    let last_timestamp_str = "";
 
-    // step through each pixel placed in order of snowflake
-    let finished = false;
-    while (!finished) {
-        // check if a new page is needed
+    // step through each pixel placed in order of snowflake, a page at a time
+    while (true) {
+        const pixel_res = await client.query(`
+            SELECT
+                x,
+                y,
+                color,
+                snowflake
+            FROM pixels
+            WHERE snowflake > $1
+            ORDER BY snowflake ASC
+            LIMIT $2
+        `, [last_snowflake, PAGE_SIZE]);
+
+        const page_rows: {x: number, y: number, color: string, snowflake: string}[] = pixel_res.rows;
+
         if (page_rows.length === 0) {
-            const pixel_res = await client.query(`
-                SELECT
-                    x,
-                    y,
-                    color,
-                    snowflake
-                FROM pixels
-                WHERE snowflake > $1
-                ORDER BY snowflake ASC
-                LIMIT $2
-            `, [last_snowflake, PAGE_SIZE]);
-
-            if (pixel_res.rows.length === 0) {
-                finished = true;
-                break;
-            }
-
-            page_rows = pixel_res.rows;
-            page_idx++;
+            break;
         }
 
-        const row = page_rows.shift();
+        for (const {x, y, color, snowflake} of page_rows) {
+            last_snowflake = snowflake;
 
-        if (!row) {
-            // page exhausted, continue to next iteration to load new page (or finish)
-            continue;
+            native_ctx.fillStyle = color;
+            native_ctx.fillRect(x, y, 1, 1);
+
+            timestamped_ctx.fillStyle = color;
+            timestamped_ctx.fillRect(x * PIXEL_SIZE, y * PIXEL_SIZE, PIXEL_SIZE, PIXEL_SIZE);
+
+            // restore the strip under the old timestamp, then draw the new one
+            timestamped_ctx.drawImage(
+                native_canvas,
+                0, strip_native_y, grid_width, strip_rows,
+                0, strip_native_y * PIXEL_SIZE, output_width, strip_rows * PIXEL_SIZE,
+            );
+
+            const timestamp_num = Number(snowflake_api.deconstruct(snowflake).timestamp);
+            const timestamp_str = new Date(timestamp_num).toLocaleString();
+            last_timestamp_str = timestamp_str;
+
+            timestamped_ctx.font = "20px sans-serif";
+            timestamped_ctx.fillStyle = "rgba(0, 0, 0, 0.5)";
+            timestamped_ctx.fillText(timestamp_str, 10, output_height - 10);
+
+            const native_data = native_ctx.getImageData(0, 0, grid_width, grid_height).data;
+            const timestamped_data = timestamped_ctx.getImageData(0, 0, output_width, output_height).data;
+
+            await Promise.all([
+                write_frame(normal_output.encoder, Buffer.from(native_data.buffer, native_data.byteOffset, native_data.byteLength)),
+                write_frame(timestamped_output.encoder, Buffer.from(timestamped_data.buffer, timestamped_data.byteOffset, timestamped_data.byteLength)),
+            ]);
+
+            progress_bar.tick();
+            processed_rows++;
         }
-
-        const {x, y, color, snowflake} = row;
-        last_snowflake = snowflake;
-
-        // draw pixel
-        normal_ctx.save()
-
-        normal_ctx.fillStyle = color;
-
-        const draw_x = x * PIXEL_SIZE;
-        const draw_y = y * PIXEL_SIZE;
-        const draw_size = PIXEL_SIZE;
-        normal_ctx.fillRect(draw_x, draw_y, draw_size, draw_size);
-
-        normal_ctx.restore();
-
-        // export normal image
-        const normal_buffer = normal_canvas.toBuffer("image/png");
-        fs.writeFileSync(path.join(normal_output_dir, `${snowflake}.png`), normal_buffer);
-
-        // overwrite timestamped canvas with normal canvas
-        timestamped_ctx.clearRect(0, 0, timestamped_canvas.width, timestamped_canvas.height);
-        timestamped_ctx.drawImage(normal_canvas, 0, 0);
-
-        // add timestamp to bottom left
-        const timestamp = snowflake_api.deconstruct(snowflake).timestamp;
-        const timestamp_num = Number(timestamp);
-        const date = new Date(timestamp_num);
-        const timestamp_str =  date.toLocaleString();
-
-        timestamped_ctx.save();
-
-        timestamped_ctx.font = "20px sans-serif";
-        timestamped_ctx.fillStyle = "rgba(0, 0, 0, 0.5)";
-
-        timestamped_ctx.fillText(timestamp_str, 10, timestamped_canvas.height - 10);
-
-        timestamped_ctx.restore();
-
-        // export timestamped image
-        const timestamped_buffer = timestamped_canvas.toBuffer("image/png");
-        fs.writeFileSync(path.join(timestamped_output_dir, `${snowflake}.png`), timestamped_buffer);
-
-        // write to ffmpeg concat lists
-        normal_list_file.write(`file '${path.join(normal_output_dir, `${snowflake}.png`)}'\n`);
-        normal_list_file.write(`duration ${SECONDS_PER_PIXEL}\n`);
-        timestamped_list_file.write(`file '${path.join(timestamped_output_dir, `${snowflake}.png`)}'\n`);
-        timestamped_list_file.write(`duration ${SECONDS_PER_PIXEL}\n`);
-
-        progress_bar.tick();
-        processed_rows++;
     }
 
-    // hold on last frame
-    normal_list_file.write(`file '${path.join(normal_output_dir, `${last_snowflake}.png`)}'\n`);
-    normal_list_file.write(`duration ${LAST_FRAME_HOLD_TIME}\n`);
-    timestamped_list_file.write(`file '${path.join(timestamped_output_dir, `${last_snowflake}.png`)}'\n`);
-    timestamped_list_file.write(`duration ${LAST_FRAME_HOLD_TIME}\n`);
+    normal_output.encoder.stdin.end();
+    timestamped_output.encoder.stdin.end();
 
-    // close ffmpeg concat lists
-    normal_list_file.end();
-    timestamped_list_file.end();
+    console.log(`Rendered ${processed_rows} pixels (last timestamp ${last_timestamp_str}). Waiting for encoders to finish...`);
 
-    console.log(`Timelapse image sequences generated for ${processed_rows} pixels.`);
-
-    // test for ffmpeg with libvpx
-    try {
-        const version = await ffmpeg(["-version"]);
-        if (!version.stdout.includes("--enable-libvpx")) {
-            console.error("ffmpeg is not compiled with libvpx support, cannot generate webm videos. Please install a version of ffmpeg with libvpx support.");
-            return;
-        }
-    } catch (_e) {
-        console.warn("ffmpeg not found, skipping video generation. Please install ffmpeg to enable video generation.");
-        return;
-    }
-
-    // generate videos
-    const normal_video_path = path.join(output_dir, "timelapse_normal.webm");
-    const timestamped_video_path = path.join(output_dir, "timelapse_timestamped.webm");
-
-    console.log("Generating normal timelapse video...");
-    await ffmpeg([
-        "-y",
-        "-f", "concat",
-        "-safe", "0",
-        "-i", normal_list_path,
-        "-c:v", "libvpx-vp9",
-        "-pix_fmt", "yuv420p",
-        normal_video_path,
-    ]);
+    await Promise.all([normal_output.finished, timestamped_output.finished]);
 
     console.log("Normal timelapse video generated at:", normal_video_path);
-
-    console.log("Generating timestamped timelapse video...");
-    await ffmpeg([
-        "-y",
-        "-f", "concat",
-        "-safe", "0",
-        "-i", timestamped_list_path,
-        "-c:v", "libvpx-vp9",
-        "-pix_fmt", "yuv420p",
-        timestamped_video_path,
-    ]);
-
     console.log("Timestamped timelapse video generated at:", timestamped_video_path);
-
     console.log("Timelapse generation complete.");
 }
 
